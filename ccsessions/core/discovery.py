@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +12,22 @@ from .models import Project, Session, TokenStats
 from .parser import extract_cwd, get_token_stats
 
 DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+# Claude Code names a transcript after its session id, and that id is what we
+# hand to `claude --resume`, so a file named anything else is not a session we
+# could ever open. Cloud syncers drop copies next to the original —
+# "<id>.sync-conflict-20261126-124321-DEVICEID.jsonl" (Syncthing),
+# "<id> (conflicted copy).jsonl" (Dropbox), "<id> 2.jsonl" (iCloud) — and
+# without this check each one became a session row that inflated the project's
+# message and token totals.
+_SESSION_ID_RE = re.compile(
+    r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+
+
+def _session_files(directory: Path) -> list[Path]:
+    """Transcripts in `directory`, skipping anything not named after a session id."""
+    return sorted(p for p in directory.glob("*.jsonl") if _SESSION_ID_RE.match(p.stem))
 
 
 def _parse_iso(value: object) -> datetime | None:
@@ -97,13 +114,13 @@ def _load_project(
     sessions: list[Session] = []
     seen: set[str] = set()
 
-    for jsonl in proj_dir.glob("*.jsonl"):
+    for jsonl in _session_files(proj_dir):
         sid = jsonl.stem
         seen.add(sid)
         entry = indexed.get(sid, {})
         sessions.append(_build_session(sid, jsonl, entry, live_ids, project_path, cache))
 
-    for jsonl in (proj_dir / ARCHIVE_SUBDIR).glob("*.jsonl"):
+    for jsonl in _session_files(proj_dir / ARCHIVE_SUBDIR):
         sid = jsonl.stem
         if sid in seen:
             continue

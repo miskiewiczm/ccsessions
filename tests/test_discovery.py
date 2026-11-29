@@ -134,3 +134,26 @@ def test_worktree_is_told_apart_from_its_main_checkout(fake_base):
         "fake-project",
         "fake-project ⎇ feature",
     }
+
+
+def test_syncer_copies_are_not_sessions(fake_base):
+    """A cloud syncer's copy sits in the project directory but is not a session."""
+    proj = fake_base / "-tmp-fake-project"
+    arch = proj / ARCHIVE_SUBDIR
+    arch.mkdir(parents=True, exist_ok=True)
+    for name in (
+        f"{SID}.sync-conflict-20261126-124321-COZLUML.jsonl",  # Syncthing
+        f"{SID} (conflicted copy).jsonl",  # Dropbox
+        f"{SID} 2.jsonl",  # iCloud Drive
+        "notes.jsonl",  # anything else that is simply not a session
+    ):
+        write_transcript(proj / name, exchanges=9)
+        write_transcript(arch / name, exchanges=9)
+
+    projects = discover_projects(base=fake_base)
+    assert len(projects) == 1
+    p = projects[0]
+    assert [s.session_id for s in p.sessions] == [SID]
+    # the copies would otherwise have inflated these
+    assert p.sessions[0].tokens.total == 30
+    assert p.sessions[0].message_count == 4
