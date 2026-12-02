@@ -770,6 +770,7 @@ class CCSessionsApp(App):
         if get_current_worker().is_cancelled:
             return
         self._aliases.apply(projects)
+        self._cache.prune({str(s.jsonl_path) for p in projects for s in p.sessions})
         self._cache.save()
         elapsed = time.monotonic() - started
         self.call_from_thread(self._apply_projects, projects, elapsed)
