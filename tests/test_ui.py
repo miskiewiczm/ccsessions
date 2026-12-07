@@ -421,3 +421,30 @@ async def _exercise_focused_pane_border() -> None:
 
 def test_focused_pane_border_uses_accent():
     asyncio.run(_exercise_focused_pane_border())
+
+
+async def _exercise_long_names_fit() -> None:
+    projects = _fake_projects()
+    projects[0].project_path = "/tmp/" + "y" * 200
+    projects[0].sessions[0].first_prompt = "x" * 200
+    app = CCSessionsApp()
+    with patch.object(appmod, "discover_projects", lambda **_kw: projects):
+        async with app.run_test(size=(120, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.pause()
+            tables = [app.query_one("#projects-table"), app.query_one("#sessions-table")]
+            narrow = []
+            for t in tables:
+                # long names are elided instead of scrolling the table sideways
+                assert t.virtual_size.width <= t.scrollable_content_region.width
+                narrow.append(t.columns["fit"].width)
+            await pilot.resize_terminal(200, 40)
+            await pilot.pause()
+            await pilot.pause()
+            for t, before in zip(tables, narrow, strict=True):
+                assert t.columns["fit"].width > before
+
+
+def test_long_names_fit_pane():
+    asyncio.run(_exercise_long_names_fit())

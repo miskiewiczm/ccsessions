@@ -4,6 +4,7 @@ import os
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable
 
 from rich.console import Group
 from rich.markdown import Markdown
@@ -427,6 +428,36 @@ class ExportScreen(ModalScreen[tuple[str, str] | None]):
         self.dismiss(None)
 
 
+class FitTable(DataTable):
+    """The column keyed "fit" takes the width the other columns leave, elided."""
+
+    FIT_MIN = 15  # below this the table scrolls sideways rather than show a stub
+
+    # hooks DataTable's private sizing pass (Textual 8.x); recheck on upgrade
+    def _update_dimensions(self, new_rows: Iterable) -> None:
+        super()._update_dimensions(new_rows)  # measures the other columns first
+        fit = self.columns.get("fit")
+        if fit is None:
+            return
+        others = sum(c.get_render_width(self) for k, c in self.columns.items() if k != "fit")
+        # reserve the vertical scrollbar only when the rows overflow (row height 1)
+        # self.size is the content box already: border/padding are excluded
+        bar = self.styles.scrollbar_size_vertical
+        if self.row_count <= self.size.height - self.header_height:
+            bar = 0
+        room = self.size.width - bar
+        width = max(self.FIT_MIN, room - others - 2 * self.cell_padding)
+        if fit.auto_width or fit.width != width:
+            fit.auto_width, fit.width = False, width
+            self._clear_caches()
+            # recompute virtual_size now: a deferred rerun waits for an idle that
+            # may never come after the last resize, leaving a stale h-scrollbar
+            super()._update_dimensions(())
+
+    def on_resize(self, _: events.Resize) -> None:
+        self._require_update_dimensions = True
+
+
 class CCSessionsApp(App):
     """Four panes (projects / sessions / details / conversation) + resume."""
 
@@ -650,13 +681,13 @@ class CCSessionsApp(App):
         yield Header()
         with Container(id="main"):
             with Container(id="group"):
-                yield DataTable(
+                yield FitTable(
                     id="projects-table",
                     cursor_type="row",
                     zebra_stripes=True,
                 )
                 with Container(id="sub"):
-                    yield DataTable(
+                    yield FitTable(
                         id="sessions-table",
                         cursor_type="row",
                         zebra_stripes=True,
@@ -688,10 +719,14 @@ class CCSessionsApp(App):
             self.theme = "ansi-dark"  # unknown theme name — fall back
         self._apply_markdown_styles()
         ptable = self.query_one("#projects-table", DataTable)
-        ptable.add_columns(" ", "Project", "Sessions", "Tokens")
+        # live marker sits in the name cell: one space instead of two paddings
+        ptable.add_column("  Project", key="fit")
+        ptable.add_columns("Sessions", "Tokens")
         ptable.border_title = "Projects"
         stable = self.query_one("#sessions-table", DataTable)
-        stable.add_columns(" ", "  ", "Title", "Msgs", "Tokens", "Modified")
+        stable.add_column("  ")  # status marker + watch eye share one cell
+        stable.add_column("Title", key="fit")
+        stable.add_columns("Msgs", "Tokens", "Modified")
         stable.border_title = "Sessions"
         self.query_one("#info-scroll").border_title = "Details"
         self.query_one("#conv-scroll").border_title = "Conversation"
@@ -887,7 +922,13 @@ class CCSessionsApp(App):
             else:
                 live = Text(" ")
             name_style = f"{pal['muted']} italic" if all_archived else f"bold {pal['primary']}"
-            name = Text(p.display_name, style=name_style)
+            name = Text.assemble(
+                live,
+                " ",
+                (p.display_name, name_style),
+                no_wrap=True,
+                overflow="ellipsis",
+            )
             sess_label = (
                 f"{len(active)}"
                 if not archived
@@ -896,7 +937,7 @@ class CCSessionsApp(App):
             count = Text(sess_label, style=pal["number"], justify="right")
             tok_style = pal["muted"] if all_archived else pal["secondary"]
             tokens = Text(fmt_tokens(p.total_tokens), style=tok_style, justify="right")
-            table.add_row(live, name, count, tokens)
+            table.add_row(name, count, tokens)
         if table.row_count:
             row = 0
             if prev_dir is not None:
@@ -965,8 +1006,6 @@ class CCSessionsApp(App):
                 marker = Text(" ")
             inactive = s.is_missing or s.is_archived
             desc_raw = s.display_title.replace("\n", " ").strip() or s.session_id
-            if len(desc_raw) > 80:
-                desc_raw = desc_raw[:77] + "..."
             if inactive:
                 desc_style = pal["muted"]
             elif s.is_sidechain:
@@ -975,14 +1014,15 @@ class CCSessionsApp(App):
                 desc_style = f"bold {pal['text']}"
             else:
                 desc_style = pal["text"]
-            desc = Text(desc_raw, style=desc_style)
+            desc = Text(desc_raw, style=desc_style, no_wrap=True, overflow="ellipsis")
             count_style = pal["muted"] if inactive else pal["number"]
             count = Text(str(s.message_count), style=count_style, justify="right")
             tok_style = pal["muted"] if inactive else pal["secondary"]
             tok_text = "-" if s.is_missing else fmt_tokens(s.tokens)
             tokens = Text(tok_text, style=tok_style, justify="right")
             modified = Text(fmt_date(s.modified), style=pal["muted"])
-            table.add_row(marker, self._watch_eye(s, pal), desc, count, tokens, modified)
+            icons = Text.assemble(marker, self._watch_eye(s, pal))
+            table.add_row(icons, desc, count, tokens, modified)
         if prev_sid is not None:
             for row, s in enumerate(sessions):
                 if s.session_id == prev_sid:
