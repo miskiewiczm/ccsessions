@@ -5,10 +5,11 @@ import shutil
 from pathlib import Path
 
 from .models import Project, Session
+from .paths import claude_config_dir
 
 ARCHIVE_SUBDIR = "archived"
-PROJECTS_DIR = Path.home() / ".claude" / "projects"
-PROJECTS_ARCHIVE_DIR = Path.home() / ".claude" / "projects-archive"
+PROJECTS_DIR = claude_config_dir() / "projects"
+PROJECTS_ARCHIVE_DIR = claude_config_dir() / "projects-archive"
 
 
 class ManageError(RuntimeError):
