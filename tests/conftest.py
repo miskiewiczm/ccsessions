@@ -13,6 +13,12 @@ def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "DEFAULT_SETTINGS_PATH", tmp_path / "user-settings.json")
 
 
+@pytest.fixture(autouse=True)
+def _no_config_dir_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's own CLAUDE_CONFIG_DIR out of the tests."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+
 SID = "11111111-aaaa-bbbb-cccc-000000000001"
 
 

@@ -135,6 +135,8 @@ by that directory, so naming one of them leaves the other rows alone.
 - **Code blocks** — fenced code follows the app theme with a matching
   pygments style. Set `CCSESSIONS_CODE_THEME` to pin a specific one
   (any name from `pygments.styles.get_all_styles()`).
+- `CLAUDE_CONFIG_DIR` — the same variable Claude Code uses; when set, sessions are
+  read from (and resumed with) that directory instead of `~/.claude`
 - `CCSESSIONS_LIVE_DIR` — where live documents (`l`) are written; defaults to
   the session's own project directory. Point it at a plain directory when your
   projects are Quarto projects.
