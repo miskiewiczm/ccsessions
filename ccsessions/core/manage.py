@@ -15,6 +15,15 @@ class ManageError(RuntimeError):
     pass
 
 
+def _move_session_dir(src_dir: Path, dest_dir: Path, session_id: str) -> None:
+    """Move the <session-id>/ directory (subagents/, tool-results/) along with
+    the transcript, so `claude --resume` still finds it after a restore."""
+    src = src_dir / session_id
+    dest = dest_dir / session_id
+    if src.is_dir() and not dest.exists():
+        shutil.move(str(src), str(dest))
+
+
 def archive_session(session: Session) -> Path:
     """Move the .jsonl into the archived/ subdirectory — it disappears from
     `claude --resume` but stays on disk and can be restored."""
@@ -25,6 +34,7 @@ def archive_session(session: Session) -> Path:
         dest_dir.mkdir(exist_ok=True)
         dest = dest_dir / session.jsonl_path.name
         session.jsonl_path.rename(dest)
+        _move_session_dir(session.jsonl_path.parent, dest_dir, session.session_id)
     except OSError as e:
         raise ManageError(str(e)) from e
     return dest
@@ -39,6 +49,7 @@ def restore_session(session: Session) -> Path:
     dest = session.jsonl_path.parent.parent / session.jsonl_path.name
     try:
         session.jsonl_path.rename(dest)
+        _move_session_dir(session.jsonl_path.parent, dest.parent, session.session_id)
     except OSError as e:
         raise ManageError(str(e)) from e
     return dest
@@ -67,8 +78,44 @@ def _remove_index_entry(proj_dir: Path, session_id: str) -> None:
             raise ManageError(str(e)) from e
 
 
+def _is_legacy_agent_of(path: Path, session_id: str) -> bool:
+    """Older Claude Code versions wrote subagent transcripts as agent-*.jsonl
+    next to the session file; their first record names the parent session."""
+    try:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    return json.loads(line).get("sessionId") == session_id
+    except (OSError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def _session_artifacts(proj_dir: Path, session_id: str) -> list[Path]:
+    """Everything Claude Code keeps on disk for one session besides the .jsonl.
+
+    `proj_dir` is <claude dir>/projects/<project> (or projects-archive/...), so
+    the Claude config dir is two levels up — this also covers CLAUDE_CONFIG_DIR.
+    """
+    if not session_id or "/" in session_id or session_id in (".", ".."):
+        return []
+    claude_dir = proj_dir.parent.parent
+    paths: list[Path] = []
+    for base in (proj_dir, proj_dir / ARCHIVE_SUBDIR):
+        paths.append(base / session_id)  # subagents/, tool-results/
+        paths += [p for p in base.glob("agent-*.jsonl") if _is_legacy_agent_of(p, session_id)]
+    paths += [
+        claude_dir / "session-env" / session_id,
+        claude_dir / "file-history" / session_id,
+        claude_dir / "debug" / f"{session_id}.txt",
+        *(claude_dir / "todos").glob(f"{session_id}-*.json"),
+    ]
+    return paths
+
+
 def delete_session(session: Session) -> None:
-    """Delete the transcript file (if present) and its sessions-index.json entry."""
+    """Delete the transcript, its subagent/tool-result directory, the other
+    per-session data Claude Code keeps, and its sessions-index.json entry."""
     try:
         if session.jsonl_path.is_file():
             session.jsonl_path.unlink()
@@ -77,7 +124,18 @@ def delete_session(session: Session) -> None:
     proj_dir = session.jsonl_path.parent
     if proj_dir.name == ARCHIVE_SUBDIR:
         proj_dir = proj_dir.parent
+    failed: list[str] = []
+    for path in _session_artifacts(proj_dir, session.session_id):
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+        except OSError:
+            failed.append(path.name)
     _remove_index_entry(proj_dir, session.session_id)
+    if failed:
+        raise ManageError("transcript deleted, but could not remove: " + ", ".join(failed))
 
 
 def archive_project(project: Project) -> Path:

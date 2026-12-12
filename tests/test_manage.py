@@ -117,3 +117,53 @@ def test_delete_project_removes_directory(fake_base):
     project = discover_projects(base=fake_base)[0]
     delete_project(project)
     assert not (fake_base / "-tmp-fake-project").exists()
+
+
+def _make_session_artifacts(fake_base):
+    """Create the per-session data Claude Code writes next to a transcript."""
+    claude_dir = fake_base.parent
+    proj = fake_base / "-tmp-fake-project"
+    (proj / SID / "subagents").mkdir(parents=True)
+    (proj / SID / "subagents" / "agent-a1.jsonl").write_text("{}\n")
+    (proj / SID / "tool-results").mkdir()
+    (proj / "agent-legacy.jsonl").write_text(json.dumps({"sessionId": SID}) + "\n")
+    (proj / "agent-other.jsonl").write_text(json.dumps({"sessionId": "someone-else"}) + "\n")
+    for sub in ("session-env", "file-history"):
+        (claude_dir / sub / SID).mkdir(parents=True)
+    (claude_dir / "todos").mkdir()
+    (claude_dir / "todos" / f"{SID}-agent-{SID}.json").write_text("[]")
+    (claude_dir / "todos" / "other-agent-other.json").write_text("[]")
+    (claude_dir / "debug").mkdir()
+    (claude_dir / "debug" / f"{SID}.txt").write_text("")
+    return claude_dir, proj
+
+
+def test_delete_session_removes_subagents_and_session_data(fake_base):
+    claude_dir, proj = _make_session_artifacts(fake_base)
+    delete_session(_session(fake_base))
+    assert not (proj / SID).exists()
+    assert not (proj / "agent-legacy.jsonl").exists()
+    assert (proj / "agent-other.jsonl").exists()
+    assert not (claude_dir / "session-env" / SID).exists()
+    assert not (claude_dir / "file-history" / SID).exists()
+    assert not (claude_dir / "debug" / f"{SID}.txt").exists()
+    assert list((claude_dir / "todos").iterdir()) == [claude_dir / "todos" / "other-agent-other.json"]
+
+
+def test_delete_archived_session_removes_its_directory(fake_base):
+    _, proj = _make_session_artifacts(fake_base)
+    archive_session(_session(fake_base))
+    assert (proj / manage.ARCHIVE_SUBDIR / SID / "subagents").is_dir()
+    delete_session(_session(fake_base))
+    assert not (proj / manage.ARCHIVE_SUBDIR / SID).exists()
+    assert not (proj / SID).exists()
+
+
+def test_archive_and_restore_move_session_directory(fake_base):
+    _, proj = _make_session_artifacts(fake_base)
+    archive_session(_session(fake_base))
+    assert not (proj / SID).exists()
+    assert (proj / manage.ARCHIVE_SUBDIR / SID / "subagents" / "agent-a1.jsonl").is_file()
+    restore_session(_session(fake_base))
+    assert (proj / SID / "subagents" / "agent-a1.jsonl").is_file()
+    assert not (proj / manage.ARCHIVE_SUBDIR / SID).exists()
