@@ -699,7 +699,7 @@ class CCSessionsApp(App):
         self.query_one("#conv-scroll").border_title = "Conversation"
         self.action_refresh()
         ptable.focus()
-        if load_settings().get("check_updates", True):
+        if load_settings().get("check_updates", False):
             self._check_update()
         self.watch(self.screen, "focused", self._highlight_focused_pane)
         interval = _auto_refresh_seconds()

@@ -32,11 +32,11 @@ async def _subtitle(settings: dict) -> str:
 
 
 def test_newer_release_shown_in_header():
-    assert asyncio.run(_subtitle({})).startswith("v999.0.0 available — ")
+    assert asyncio.run(_subtitle({"check_updates": True})).startswith("v999.0.0 available — ")
 
 
-def test_update_check_can_be_disabled():
-    assert asyncio.run(_subtitle({"check_updates": False})) == f"v{__version__}"
+def test_update_check_off_by_default():
+    assert asyncio.run(_subtitle({})) == f"v{__version__}"
 
 
 def test_version_flag():
