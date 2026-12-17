@@ -1585,7 +1585,7 @@ class CCSessionsApp(App):
         what = (
             "the index entry (the file lives on another machine — it stays there)"
             if s.is_missing
-            else "the transcript and the index entry"
+            else "the transcript, its subagents and tool results, and the index entry"
         )
         msg = (
             f"Delete session “{s.display_title[:50]}”?\n"
