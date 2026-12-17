@@ -5,6 +5,8 @@ import shlex
 import shutil
 from dataclasses import dataclass
 
+from .paths import claude_config_dir
+
 
 @dataclass
 class ResumeRequest:
@@ -19,6 +21,9 @@ class ResumeError(RuntimeError):
 def build_resume_command(req: ResumeRequest) -> str:
     """Shell command that resumes the session — for copy/paste into a terminal."""
     cmd = f"claude --resume {shlex.quote(req.session_id)}"
+    if os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
+        # the target terminal may default to another config dir
+        cmd = f"CLAUDE_CONFIG_DIR={shlex.quote(str(claude_config_dir()))} {cmd}"
     if req.cwd and os.path.isdir(req.cwd):
         cmd = f"cd {shlex.quote(req.cwd)} && {cmd}"
     return cmd

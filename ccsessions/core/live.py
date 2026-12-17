@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 
-DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "sessions"
+from .paths import claude_config_dir
+
+DEFAULT_SESSIONS_DIR = claude_config_dir() / "sessions"
 
 
 def _pid_alive(pid: int) -> bool:

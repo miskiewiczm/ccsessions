@@ -15,3 +15,10 @@ def test_command_skips_cd_for_missing_directory(tmp_path):
         ResumeRequest(session_id="abc-123", cwd=str(tmp_path / "gone"))
     )
     assert cmd == "claude --resume abc-123"
+
+
+def test_command_carries_config_dir_override(tmp_path, monkeypatch):
+    config = tmp_path / "claude work"  # space forces quoting
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    cmd = build_resume_command(ResumeRequest(session_id="abc-123", cwd=str(tmp_path)))
+    assert cmd == f"cd {tmp_path} && CLAUDE_CONFIG_DIR='{config}' claude --resume abc-123"

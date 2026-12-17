@@ -10,8 +10,9 @@ from .live import get_live_session_ids
 from .manage import ARCHIVE_SUBDIR, PROJECTS_ARCHIVE_DIR
 from .models import Project, Session, TokenStats
 from .parser import extract_cwd, get_token_stats
+from .paths import claude_config_dir
 
-DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DEFAULT_PROJECTS_DIR = claude_config_dir() / "projects"
 
 # Claude Code names a transcript after its session id, and that id is what we
 # hand to `claude --resume`, so a file named anything else is not a session we
