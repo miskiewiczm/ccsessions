@@ -18,7 +18,7 @@ A fast terminal UI for browsing, previewing, resuming and managing
   `cd <dir> && claude --resume <id>` command to the clipboard (OSC 52)
 - **Archive & delete** — move sessions out of `claude --resume` (reversibly)
   or delete them for good, per session or per project, with confirmation
-  dialogs; sessions whose transcript lives on another synced machine are
+  dialogs, one at a time or a selected range at once; sessions whose transcript lives on another synced machine are
   detected and marked (✕)
 - **Responsive layout** — wide terminals get a side-by-side layout with a
   full-height conversation pane; narrow (half-screen) terminals get a stacked
@@ -71,6 +71,9 @@ ccsessions
 | `Tab` / `Shift+Tab` | Switch panes |
 | `r` | Resume the selected session (in place) |
 | `c` | Copy the resume command to the clipboard |
+| `v` | Start / end a range selection (as in lazygit); moving extends it |
+| `Shift+↑/↓` / `K` / `J` | Extend a range; a plain move ends it |
+| `Esc` | Clear the range selection |
 | `a` | Archive ↔ restore session · archive ↔ restore project |
 | `d` | Delete session / project (with confirmation) |
 | `n` | Rename project (set a display alias) |

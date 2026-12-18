@@ -448,3 +448,104 @@ async def _exercise_long_names_fit() -> None:
 
 def test_long_names_fit_pane():
     asyncio.run(_exercise_long_names_fit())
+
+
+def _many_sessions(n: int, deleted: set[str]) -> list[Project]:
+    projects = _fake_projects()
+    projects[0].sessions = [
+        Session(
+            session_id=f"s{i}",
+            jsonl_path=Path(f"/nonexistent/s{i}.jsonl"),
+            project_path="/tmp/x",
+            first_prompt=f"task {i}",
+        )
+        for i in range(n)
+        if f"s{i}" not in deleted
+    ]
+    return projects
+
+
+async def _exercise_range_selection() -> None:
+    deleted: set[str] = set()
+    with (
+        patch.object(appmod, "discover_projects", lambda **_kw: _many_sessions(8, deleted)),
+        patch.object(appmod, "delete_session", lambda s: deleted.add(s.session_id)),
+    ):
+        app = CCSessionsApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            st = app.query_one("#sessions-table", DataTable)
+            await pilot.press("tab")
+            await pilot.press("j")  # s1
+
+            # v anchors a sticky range that plain moves extend
+            await pilot.press("v", "j", "j")
+            await pilot.pause()
+            assert st._selected_rows == frozenset({1, 2, 3})
+            assert "3 selected" in st.border_title
+            await pilot.press("escape")
+            await pilot.pause()
+            assert st._selected_rows == frozenset()
+            assert st.border_title == "Sessions"
+
+            # a Shift range lasts until a move without Shift, as in lazygit
+            await pilot.press("shift+down", "J")
+            await pilot.pause()
+            assert st._selected_rows == frozenset({3, 4, 5})
+            await pilot.press("k")
+            await pilot.pause()
+            assert st._selected_rows == frozenset()
+
+            # bulk delete: one confirmation, then the cursor lands after the range
+            await pilot.press("K", "K")  # rows 2..4, cursor on top
+            await pilot.pause()
+            assert st._selected_rows == frozenset({2, 3, 4}) and st.cursor_row == 2
+            await pilot.press("d")
+            await pilot.pause()
+            assert "Delete 3 sessions?" in str(app.screen.query_one("#dialog-message").render())
+            await pilot.press("y")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert deleted == {"s2", "s3", "s4"}
+            assert st.row_count == 5 and st._selected_rows == frozenset()
+            current = app._current_session()
+            assert current is not None and current.session_id == "s5"
+
+
+def test_range_selection_and_bulk_delete():
+    asyncio.run(_exercise_range_selection())
+
+
+async def _exercise_delete_keeps_cursor_in_place() -> None:
+    deleted: set[str] = set()
+    with (
+        patch.object(appmod, "discover_projects", lambda **_kw: _many_sessions(4, deleted)),
+        patch.object(appmod, "delete_session", lambda s: deleted.add(s.session_id)),
+    ):
+        app = CCSessionsApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("tab", "j", "j")  # s2
+            for expected in ("s3", "s1", "s0"):
+                await pilot.press("d", "y")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                current = app._current_session()
+                # the next session, or the previous one once the last is gone
+                assert current is not None and current.session_id == expected
+
+
+def test_delete_moves_cursor_to_the_next_session():
+    asyncio.run(_exercise_delete_keeps_cursor_in_place())
+
+
+def test_successor_key():
+    old = ["a", "b", "c", "d"]
+    assert appmod.successor_key(old, 1, {"a", "b", "c", "d"}) == "b"
+    assert appmod.successor_key(old, 1, {"a", "c", "d"}) == "c"
+    assert appmod.successor_key(old, 1, {"a", "d"}) == "d"
+    assert appmod.successor_key(old, 3, {"a", "b"}) == "b"
+    assert appmod.successor_key(old, 1, {"x"}) is None
+    assert appmod.successor_key(old, -1, {"a"}) is None
