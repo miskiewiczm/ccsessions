@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -10,6 +11,7 @@ from rich.console import Group
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.padding import Padding
+from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme as RichTheme
 from textual import events, work
@@ -241,6 +243,51 @@ def short_path(path: str) -> str:
     return path
 
 
+@dataclass
+class RangeSelection:
+    """A lazygit-style range: from `anchor` to the cursor, both inclusive.
+
+    Items are tracked by key (session id, project directory), not by row,
+    so a rescan that reorders the list keeps the range on the same items.
+    `sticky` comes from `v` and survives plain moves; a range started with
+    Shift lasts until the cursor moves without it (`cursor` is where the
+    last Shift move landed).
+    """
+
+    anchor: object
+    sticky: bool
+    cursor: object = None
+
+
+def successor_key(old_keys: list, row: int, alive: set) -> object | None:
+    """Where the cursor goes when the list is rebuilt.
+
+    The item it was on if that survived, else the next survivor below it,
+    else the nearest one above — so deleting a row (or a range ending at
+    `row`) lands on the item after it instead of jumping to the top.
+    """
+    if not 0 <= row < len(old_keys):
+        return None
+    for key in old_keys[row:]:
+        if key in alive:
+            return key
+    for key in reversed(old_keys[:row]):
+        if key in alive:
+            return key
+    return None
+
+
+def bullet_list(titles: list[str], limit: int = 5) -> str:
+    lines = [f"  • {t[:50]}" for t in titles[:limit]]
+    if len(titles) > limit:
+        lines.append(f"  … and {len(titles) - limit} more")
+    return "\n".join(lines)
+
+
+def plural(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
 class ConfirmScreen(ModalScreen[bool]):
     """Modal confirmation for destructive operations (y/n)."""
 
@@ -460,6 +507,36 @@ class FitTable(DataTable):
         self._require_update_dimensions = True
 
 
+class RangeTable(FitTable):
+    """DataTable that can paint a contiguous range of rows as selected.
+
+    The range is drawn as a row style, under the cells, so their own colours
+    (live dot, eye, counts) survive and the cursor bar still shows on top.
+    """
+
+    COMPONENT_CLASSES = DataTable.COMPONENT_CLASSES | {"datatable--selected"}
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._selected_rows: frozenset[int] = frozenset()
+
+    def set_selected_rows(self, rows: range | frozenset[int]) -> None:
+        rows = frozenset(rows)
+        if rows == self._selected_rows:
+            return
+        self._selected_rows = rows
+        # rendered rows are cached without the row style in their key
+        self._clear_caches()
+        self.refresh()
+
+    def _get_row_style(self, row_index: int, base_style: Style) -> Style:
+        # private DataTable hook (Textual 8.2.8): recheck when upgrading
+        style = super()._get_row_style(row_index, base_style)
+        if row_index in self._selected_rows:
+            style += self.get_component_styles("datatable--selected").rich_style
+        return style
+
+
 class CCSessionsApp(App):
     """Four panes (projects / sessions / details / conversation) + resume."""
 
@@ -604,6 +681,17 @@ class CCSessionsApp(App):
         scrollbar-color-active: ansi_white;
     }
 
+    /* Rows in a range selection (v, Shift+arrows). The accent rather than
+       the primary: light themes already draw the cursor bar in $primary. */
+    DataTable > .datatable--selected {
+        background: $accent 25%;
+    }
+
+    /* Terminal palettes cannot blend, so the range takes a solid slot. */
+    Screen:ansi DataTable > .datatable--selected {
+        background: ansi_blue;
+    }
+
     /* column labels are chrome, not data — cyan/nord8 reads lighter than the
        pane-title blue, so headers stay distinct from the focus indicators.
        The underline spans the cell padding too, so it reads as a rule under
@@ -662,6 +750,11 @@ class CCSessionsApp(App):
         Binding("shift+tab", "focus_previous", "Previous pane", show=False),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
+        # range selection, as in lazygit
+        Binding("v", "toggle_range", "Range select", show=False),
+        Binding("shift+down,J", "extend_down", "Extend selection down", show=False),
+        Binding("shift+up,K", "extend_up", "Extend selection up", show=False),
+        Binding("escape", "clear_range", "Clear selection", show=False),
     ]
 
     def __init__(self) -> None:
@@ -678,18 +771,20 @@ class CCSessionsApp(App):
         # snapshots of the currently displayed (filtered) rows
         self._vprojects: list[Project] = []
         self._vsessions: list[Session] = []
+        # range selections, by table id
+        self._ranges: dict[str, RangeSelection] = {}
 
     def compose(self) -> ComposeResult:
         yield Header()
         with Container(id="main"):
             with Container(id="group"):
-                yield FitTable(
+                yield RangeTable(
                     id="projects-table",
                     cursor_type="row",
                     zebra_stripes=True,
                 )
                 with Container(id="sub"):
-                    yield FitTable(
+                    yield RangeTable(
                         id="sessions-table",
                         cursor_type="row",
                         zebra_stripes=True,
@@ -903,12 +998,15 @@ class CCSessionsApp(App):
     def _update_filter_titles(self) -> None:
         ptable = self.query_one("#projects-table", DataTable)
         stable = self.query_one("#sessions-table", DataTable)
-        ptable.border_title = (
-            f"Projects · /{self._project_filter}" if self._project_filter else "Projects"
-        )
-        stable.border_title = (
-            f"Sessions · /{self._session_filter}" if self._session_filter else "Sessions"
-        )
+        for table, name, query in (
+            (ptable, "Projects", self._project_filter),
+            (stable, "Sessions", self._session_filter),
+        ):
+            title = f"{name} · /{query}" if query else name
+            rows = self._range_rows(table)
+            if rows is not None:
+                title += f" · {len(rows)} selected"
+            table.border_title = title
 
     def _refresh_projects_table(self) -> None:
         table = self.query_one("#projects-table", DataTable)
@@ -916,14 +1014,14 @@ class CCSessionsApp(App):
         self._update_filter_titles()
         # encoded_dir, not project_path: a Claude worktree's sessions carry the
         # main checkout's cwd, so two projects can share the same path
-        prev_dir = (
-            self._vprojects[table.cursor_row].encoded_dir
-            if 0 <= table.cursor_row < len(self._vprojects)
-            else None
-        )
+        old_dirs = [p.encoded_dir for p in self._vprojects]
         prev_row, scroll_y = table.cursor_row, table.scroll_y
         table.clear()
         self._vprojects = self._visible_projects()
+        # the project under the cursor, or its neighbour if it is gone (deleted)
+        target_dir = successor_key(
+            old_dirs, prev_row, {p.encoded_dir for p in self._vprojects}
+        )
         for p in self._vprojects:
             active = [s for s in p.sessions if not (s.is_archived or s.is_missing)]
             archived = [s for s in p.sessions if s.is_archived or s.is_missing]
@@ -953,16 +1051,18 @@ class CCSessionsApp(App):
             table.add_row(name, count, tokens)
         if table.row_count:
             row = 0
-            if prev_dir is not None:
+            if target_dir is not None:
                 for i, p in enumerate(self._vprojects):
-                    if p.encoded_dir == prev_dir:
+                    if p.encoded_dir == target_dir:
                         row = i
                         break
             table.move_cursor(row=row)
-            if self._vprojects[row].encoded_dir == prev_dir:
+            if target_dir is not None:
                 self._keep_scroll(table, scroll_y, moved=row != prev_row)
+            self._sync_range(table)
             self._show_sessions_for(row)
         else:
+            self._sync_range(table)
             self._update_sessions_table([])
             self._update_preview(None)
 
@@ -1000,14 +1100,13 @@ class CCSessionsApp(App):
         table = self.query_one("#sessions-table", DataTable)
         pal = self._palette()
         # remember what was selected so a rebuild (refresh, filter) keeps it
-        prev_sid = (
-            self._vsessions[table.cursor_row].session_id
-            if 0 <= table.cursor_row < len(self._vsessions)
-            else None
-        )
+        old_sids = [s.session_id for s in self._vsessions]
         prev_row, scroll_y = table.cursor_row, table.scroll_y
         table.clear()
         self._vsessions = sessions
+        # the session under the cursor, or its neighbour if it is gone (deleted);
+        # after a switch of project no old id survives and the cursor starts on top
+        target_sid = successor_key(old_sids, prev_row, {s.session_id for s in sessions})
         for s in sessions:
             if s.is_missing:
                 marker = Text("✕", style=pal["muted"])
@@ -1036,12 +1135,13 @@ class CCSessionsApp(App):
             modified = Text(fmt_date(s.modified), style=pal["muted"])
             icons = Text.assemble(marker, self._watch_eye(s, pal))
             table.add_row(icons, desc, count, tokens, modified)
-        if prev_sid is not None:
+        if target_sid is not None:
             for row, s in enumerate(sessions):
-                if s.session_id == prev_sid:
+                if s.session_id == target_sid:
                     table.move_cursor(row=row)
                     self._keep_scroll(table, scroll_y, moved=row != prev_row)
                     break
+        self._sync_range(table)
 
     def _keep_scroll(self, table: DataTable, scroll_y: float, moved: bool) -> None:
         """clear() snaps a table back to the top: put the view back where the
@@ -1248,6 +1348,10 @@ class CCSessionsApp(App):
         # read the table's live cursor instead of the event payload: clear() and
         # move_cursor() queue events that arrive with an already-stale row
         table = event.data_table
+        sel = self._ranges.get(table.id or "")
+        if sel is not None and not sel.sticky and self._cursor_key(table) != sel.cursor:
+            del self._ranges[table.id or ""]  # moved without Shift, as in lazygit
+        self._sync_range(table)
         if table.id == "projects-table":
             self._show_sessions_for(table.cursor_row)
         elif table.id == "sessions-table":
@@ -1269,6 +1373,121 @@ class CCSessionsApp(App):
             focused.action_cursor_up()
         elif isinstance(focused, VerticalScroll):
             focused.scroll_up(animate=False)
+
+    # --- range selection -------------------------------------------------
+
+    def _items_of(self, table: DataTable) -> list:
+        return self._vprojects if table.id == "projects-table" else self._vsessions
+
+    @staticmethod
+    def _key_of(item: Project | Session) -> object:
+        return item.encoded_dir if isinstance(item, Project) else item.session_id
+
+    def _cursor_key(self, table: DataTable) -> object | None:
+        items = self._items_of(table)
+        if 0 <= table.cursor_row < len(items):
+            return self._key_of(items[table.cursor_row])
+        return None
+
+    def _range_rows(self, table: DataTable) -> range | None:
+        sel = self._ranges.get(table.id or "")
+        if sel is None:
+            return None
+        items = self._items_of(table)
+        if not 0 <= table.cursor_row < len(items):
+            return None
+        for i, item in enumerate(items):
+            if self._key_of(item) == sel.anchor:
+                lo, hi = sorted((i, table.cursor_row))
+                return range(lo, hi + 1)
+        return None
+
+    def _sync_range(self, table: DataTable) -> None:
+        """Repaint the range; drop it when its anchor left the list."""
+        if self._range_rows(table) is None:
+            self._ranges.pop(table.id or "", None)
+        rows = self._range_rows(table)
+        if isinstance(table, RangeTable):
+            table.set_selected_rows(rows or frozenset())
+        self._update_filter_titles()
+
+    def _range_table(self) -> DataTable | None:
+        focused = self.focused
+        if isinstance(focused, DataTable) and focused.id in ("projects-table", "sessions-table"):
+            return focused
+        return None
+
+    def action_toggle_range(self) -> None:
+        table = self._range_table()
+        if table is None or not 0 <= table.cursor_row < len(self._items_of(table)):
+            return
+        sel = self._ranges.get(table.id or "")
+        if sel is not None and sel.sticky:
+            del self._ranges[table.id or ""]
+        elif sel is not None:
+            sel.sticky = True  # a Shift range made sticky
+        else:
+            self._ranges[table.id or ""] = RangeSelection(self._cursor_key(table), sticky=True)
+        self._sync_range(table)
+
+    def _extend(self, step: int) -> None:
+        table = self._range_table()
+        if table is None or not 0 <= table.cursor_row < len(self._items_of(table)):
+            return
+        sel = self._ranges.get(table.id or "")
+        if sel is None:
+            sel = RangeSelection(self._cursor_key(table), sticky=False)
+            self._ranges[table.id or ""] = sel
+        if step > 0:
+            table.action_cursor_down()
+        else:
+            table.action_cursor_up()
+        sel.cursor = self._cursor_key(table)
+        self._sync_range(table)
+
+    def action_extend_down(self) -> None:
+        self._extend(1)
+
+    def action_extend_up(self) -> None:
+        self._extend(-1)
+
+    def action_clear_range(self) -> None:
+        table = self._range_table()
+        if table is not None and self._ranges.pop(table.id or "", None) is not None:
+            self._sync_range(table)
+
+    def _clear_ranges(self) -> None:
+        self._ranges.clear()
+        for table_id in ("#projects-table", "#sessions-table"):
+            self._sync_range(self.query_one(table_id, DataTable))
+
+    def _range_items(self, table_id: str) -> list | None:
+        """The items of a range of two or more in that table, else None."""
+        table = self.query_one(table_id, DataTable)
+        rows = self._range_rows(table)
+        if rows is None or len(rows) < 2:
+            return None
+        items = self._items_of(table)
+        return [items[i] for i in rows]
+
+    def _bulk(self, items: list, op, noun: str, verb: str, skipped: str = "") -> None:
+        """Run `op` on each item, then report and rescan."""
+        done, errors = 0, []
+        for item in items:
+            try:
+                op(item)
+                done += 1
+            except ManageError as e:
+                errors.append(str(e))
+        msg = f"{plural(done, noun)} {verb}"
+        if skipped:
+            msg += f" ({skipped})"
+        if errors:
+            msg += f" - {len(errors)} failed: {errors[0]}"
+            self.bell()
+        self._set_status(msg)
+        self._clear_ranges()
+        self.action_refresh()
 
     def _current_project(self) -> Project | None:
         ptable = self.query_one("#projects-table", DataTable)
@@ -1475,6 +1694,17 @@ class CCSessionsApp(App):
 
     def action_archive(self) -> None:
         if self._focus_on_projects():
+            projects = self._range_items("#projects-table")
+            if projects is not None:
+                ok = [p for p in projects if not (p.is_archived or p.has_live)]
+                live = sum(1 for p in projects if p.has_live)
+                if not ok:
+                    self._set_status("Nothing to archive in the selection")
+                    self.bell()
+                    return
+                skipped = f"{live} with a live session skipped" if live else ""
+                self._bulk(ok, archive_project, "project", "archived", skipped)
+                return
             p = self._current_project()
             if p is None:
                 return
@@ -1490,6 +1720,17 @@ class CCSessionsApp(App):
                 return
             self._set_status(f"Project “{p.display_name}” moved to {dest.parent}")
             self.action_refresh()
+            return
+        sessions = self._range_items("#sessions-table")
+        if sessions is not None:
+            ok = [s for s in sessions if not (s.is_archived or s.is_missing or s.is_live)]
+            live = sum(1 for s in sessions if s.is_live)
+            if not ok:
+                self._set_status("Nothing to archive in the selection")
+                self.bell()
+                return
+            skipped = f"{live} live skipped" if live else ""
+            self._bulk(ok, archive_session, "session", "archived (a = restore)", skipped)
             return
         s = self._current_session()
         if s is None:
@@ -1513,6 +1754,11 @@ class CCSessionsApp(App):
 
     def action_restore(self) -> None:
         if self._focus_on_projects():
+            projects = self._range_items("#projects-table")
+            if projects is not None:
+                ok = [p for p in projects if p.is_archived]
+                self._bulk(ok, restore_project, "project", "restored from archive")
+                return
             p = self._current_project()
             if p is None:
                 return
@@ -1532,6 +1778,11 @@ class CCSessionsApp(App):
             )
             self.bell()
             return
+        sessions = self._range_items("#sessions-table")
+        if sessions is not None:
+            ok = [s for s in sessions if s.is_archived]
+            self._bulk(ok, restore_session, "session", "restored from archive")
+            return
         s = self._current_session()
         if s is None:
             return
@@ -1546,6 +1797,10 @@ class CCSessionsApp(App):
 
     def action_delete(self) -> None:
         if self._focus_on_projects():
+            projects = self._range_items("#projects-table")
+            if projects is not None:
+                self._delete_projects(projects)
+                return
             p = self._current_project()
             if p is None:
                 return
@@ -1575,6 +1830,10 @@ class CCSessionsApp(App):
             self.push_screen(ConfirmScreen(msg), on_project_confirm)
             return
 
+        sessions = self._range_items("#sessions-table")
+        if sessions is not None:
+            self._delete_sessions(sessions)
+            return
         s = self._current_session()
         if s is None:
             return
@@ -1606,3 +1865,49 @@ class CCSessionsApp(App):
             self.action_refresh()
 
         self.push_screen(ConfirmScreen(msg), on_session_confirm)
+
+    def _delete_projects(self, projects: list[Project]) -> None:
+        ok = [p for p in projects if not p.has_live]
+        live = len(projects) - len(ok)
+        if not ok:
+            self._set_status("Every selected project has a live session — not deleting")
+            self.bell()
+            return
+        sessions = sum(len(p.sessions) for p in ok)
+        msg = (
+            f"PERMANENTLY delete {plural(len(ok), 'project')}"
+            f" ({plural(sessions, 'session')})?\n"
+            f"{bullet_list([p.display_name for p in ok])}\n"
+            + (f"{live} with a live session will be skipped.\n" if live else "")
+            + "\nIf ~/.claude is synced between machines,\n"
+            "the deletion will propagate to all of them."
+        )
+        skipped = f"{live} with a live session skipped" if live else ""
+
+        def on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                self._bulk(ok, delete_project, "project", "deleted", skipped)
+
+        self.push_screen(ConfirmScreen(msg), on_confirm)
+
+    def _delete_sessions(self, sessions: list[Session]) -> None:
+        ok = [s for s in sessions if not s.is_live]
+        live = len(sessions) - len(ok)
+        if not ok:
+            self._set_status("Every selected session is live — not deleting")
+            self.bell()
+            return
+        msg = (
+            f"Delete {plural(len(ok), 'session')}?\n"
+            f"{bullet_list([s.display_title.replace(chr(10), ' ') for s in ok])}\n"
+            + (f"{live} live will be skipped.\n" if live else "")
+            + "\nThis removes their transcripts and index entries.\n"
+            "If ~/.claude is synced between machines, the change propagates."
+        )
+        skipped = f"{live} live skipped" if live else ""
+
+        def on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                self._bulk(ok, delete_session, "session", "deleted", skipped)
+
+        self.push_screen(ConfirmScreen(msg), on_confirm)
